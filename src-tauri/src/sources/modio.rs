@@ -1,8 +1,10 @@
 //! mod.io: content mods (avatars, maps, items…) for any game on mod.io.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
-use super::{check, s, Ctx, Fetch, SearchHit};
+use super::{check, s, Ctx, Details, Fetch, Picture, SearchHit, Stats};
 use crate::db::NewMod;
 
 const API: &str = "https://api.mod.io/v1";
@@ -119,6 +121,44 @@ pub async fn fetch(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Fetch, String> {
     Ok(Fetch { request, file_name: s(&f["filename"]) })
 }
 
+fn stats_of(m: &Value) -> Stats {
+    Stats { downloads: m["stats"]["downloads_total"].as_i64(), updated: m["date_updated"].as_i64().filter(|t| *t > 0) }
+}
+
+fn details_of(m: &Value) -> Details {
+    let picture = |p: &Value| {
+        let (thumb, big, original) = (s(&p["thumb_320x180"]), s(&p["thumb_1280x720"]), s(&p["original"]));
+        Picture { full: if big.is_empty() { original } else { big }, thumb }
+    };
+    let gallery = m["media"]["images"].as_array().cloned().unwrap_or_default();
+    Details {
+        stats: stats_of(m),
+        summary: s(&m["summary"]),
+        description: s(&m["description"]),
+        format: "html",
+        pictures: std::iter::once(&m["logo"]).chain(&gallery).map(picture).filter(|p| !p.full.is_empty()).collect(),
+        tags: m["tags"].as_array().map(|a| a.iter().map(|t| s(&t["name"])).filter(|t| !t.is_empty()).collect()).unwrap_or_default(),
+        homepage: s(&m["homepage_url"]),
+    }
+}
+
+pub async fn details(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Details, String> {
+    Ok(details_of(&json(get(ctx, &format!("/mods/{}", cur.source_id))?, "mod.io").await?))
+}
+
+/// Stats for many mods by mod.io id, 100 per request (mod.io's page limit).
+pub async fn stats(ctx: &Ctx<'_>, ids: &[String]) -> Result<HashMap<String, Stats>, String> {
+    let mut out = HashMap::new();
+    for page in ids.chunks(100) {
+        let req = get(ctx, "/mods")?.query(&[("id-in", page.join(",").as_str()), ("_limit", "100")]);
+        let list = json(req, "mod.io").await?;
+        for m in list["data"].as_array().into_iter().flatten() {
+            out.insert(s(&m["id"]), stats_of(m));
+        }
+    }
+    Ok(out)
+}
+
 pub async fn search(ctx: &Ctx<'_>, query: &str) -> Result<Vec<SearchHit>, String> {
     let mut req = get(ctx, "/mods")?.query(&[("_limit", "24"), ("_sort", "-popular")]);
     if !query.trim().is_empty() {
@@ -161,4 +201,24 @@ pub async fn game_id(http: &reqwest::Client, settings: &crate::config::Settings,
     let list = json(req, "mod.io").await?;
     let g = list["data"].get(0).ok_or_else(|| format!("mod.io has no game called \"{slug}\""))?;
     Ok((g["id"].as_i64().unwrap_or(0), slug))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_mod_page() {
+        let m = serde_json::json!({
+            "summary": "A house", "description": "<p>Big</p>", "homepage_url": null, "date_updated": 1700000000,
+            "logo": { "original": "https://a/o.png", "thumb_320x180": "https://a/s.png", "thumb_1280x720": "https://a/l.png" },
+            "media": { "images": [{ "original": "https://b/o.png", "thumb_320x180": "https://b/s.png" }, {}] },
+            "tags": [{ "name": "Level" }], "stats": { "downloads_total": 1234 }
+        });
+        let d = details_of(&m);
+        assert_eq!(d.stats, Stats { downloads: Some(1234), updated: Some(1700000000) });
+        // the logo first, then the gallery; the original when there's no large thumbnail
+        assert_eq!(d.pictures.iter().map(|p| p.full.as_str()).collect::<Vec<_>>(), ["https://a/l.png", "https://b/o.png"]);
+        assert_eq!((d.tags, d.homepage.as_str()), (vec!["Level".to_string()], ""));
+    }
 }

@@ -125,6 +125,23 @@ export interface Resolved {
   deps: NewMod[];
 }
 
+/** How a mod is doing at its source. */
+export interface ModStats {
+  downloads: number | null;
+  /** unix seconds */
+  updated: number | null;
+}
+
+/** The mod's own page, for the details popup. */
+export interface ModDetails extends ModStats {
+  summary: string;
+  description: string;
+  format: "html" | "markdown" | "bbcode" | "";
+  pictures: { thumb: string; full: string }[];
+  tags: string[];
+  homepage: string;
+}
+
 export interface SearchHit {
   id: string;
   input: string;
@@ -203,6 +220,8 @@ export const api = {
   add: (game: number, mods: NewMod[]) => invoke<number>("add_mods", { game, mods }),
   remove: (id: number) => invoke<void>("remove_mod", { id }),
   checkUpdates: (game: number) => invoke<Record<string, NewMod>>("check_updates", { game }),
+  details: (id: number) => invoke<ModDetails>("mod_details", { id }),
+  stats: (game: number) => invoke<{ mods: Record<string, ModStats>; error: string | null }>("mod_stats", { game }),
   update: (id: number) => invoke<string | null>("update_mod", { id }),
   events: (game: number) => invoke<ModEvent[]>("events", { game }),
   queueSync: (game: number) => invoke<number>("queue_sync", { game }),

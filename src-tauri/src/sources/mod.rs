@@ -61,6 +61,37 @@ pub struct SearchHit {
     pub downloads: i64,
 }
 
+/// How a mod is doing where it comes from (the list itself only knows the pinned file).
+#[derive(Serialize, Clone, Copy, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub downloads: Option<i64>,
+    /// Unix seconds.
+    pub updated: Option<i64>,
+}
+
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+pub struct Picture {
+    pub thumb: String,
+    pub full: String,
+}
+
+/// The mod's own page, for the details popup.
+#[derive(Serialize, Clone, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Details {
+    #[serde(flatten)]
+    pub stats: Stats,
+    pub summary: String,
+    pub description: String,
+    /// What `description` is written in: html | markdown | bbcode
+    pub format: &'static str,
+    pub pictures: Vec<Picture>,
+    pub tags: Vec<String>,
+    /// The author's own site or repository, when the page names one.
+    pub homepage: String,
+}
+
 pub struct AddOptions {
     pub name: String,
     pub target: String,
@@ -122,6 +153,25 @@ pub async fn latest(ctx: &Ctx<'_>, m: &NewMod, deep: bool) -> Result<Option<NewM
         "nexus" => nexus::latest(ctx, m).await,
         "link" if deep => link::latest(ctx, m).await,
         _ => Ok(None),
+    }
+}
+
+/// What the mod's page says about it. Links have no page: nothing to ask.
+pub async fn details(ctx: &Ctx<'_>, m: &NewMod) -> Result<Details, String> {
+    match m.source.as_str() {
+        "modio" => modio::details(ctx, m).await,
+        "thunderstore" => thunderstore::details(ctx, m).await,
+        "nexus" => nexus::details(ctx, m).await,
+        _ => Ok(Details::default()),
+    }
+}
+
+/// Downloads and last update of one mod (mod.io has `modio::stats` for many at once).
+pub async fn stats(ctx: &Ctx<'_>, m: &NewMod) -> Result<Stats, String> {
+    match m.source.as_str() {
+        "thunderstore" => thunderstore::stats(ctx, m).await,
+        "nexus" => nexus::stats(ctx, m).await,
+        _ => Ok(Stats::default()),
     }
 }
 

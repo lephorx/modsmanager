@@ -22,7 +22,7 @@ use tokio_postgres::Client;
 
 use config::{GamePaths, Installed, Local, LocalGame, Root, Settings};
 use db::{Event, Game, Member, NewGame, NewMod, SharedMod};
-use sources::{nexus, AddOptions, Ctx, Resolved, SearchHit};
+use sources::{nexus, AddOptions, Ctx, Details, Resolved, SearchHit, Stats};
 use tauri_plugin_deep_link::DeepLinkExt;
 
 type R<T> = Result<T, String>;
@@ -625,6 +625,56 @@ async fn check_updates(state: State<'_, AppState>, game: i64) -> R<HashMap<i64, 
     if out.is_empty() {
         if let Some(e) = first_err {
             return Err(e);
+        }
+    }
+    Ok(out)
+}
+
+/// What the mod's page says about it: description, pictures, downloads.
+#[tauri::command]
+async fn mod_details(state: State<'_, AppState>, id: i64) -> R<Details> {
+    let db = state.db().await?;
+    let m = db::get_mod(&db, id).await?;
+    let (_, settings, g, _) = state.game(m.game_id).await?;
+    sources::details(&state.ctx(&settings, &g), &m.data).await
+}
+
+#[derive(Serialize, Default)]
+pub struct ListStats {
+    mods: HashMap<i64, Stats>,
+    /// Why some are missing (the first reason).
+    error: Option<String>,
+}
+
+/// Downloads and last update for every mod on a list, as their sources report them.
+#[tauri::command]
+async fn mod_stats(state: State<'_, AppState>, game: i64) -> R<ListStats> {
+    let (db, settings, g, _) = state.game(game).await?;
+    let (modio, rest): (Vec<_>, Vec<_>) = db::list_mods(&db, game).await?.into_iter().partition(|m| m.data.source == "modio");
+    let mut out = ListStats::default();
+    if !modio.is_empty() {
+        let ids: Vec<String> = modio.iter().map(|m| m.data.source_id.clone()).collect();
+        match sources::modio::stats(&state.ctx(&settings, &g), &ids).await {
+            Ok(found) => out.mods.extend(modio.iter().filter_map(|m| Some((m.id, *found.get(&m.data.source_id)?)))),
+            Err(e) => out.error = Some(e),
+        }
+    }
+    // owned lookups, as in check_updates
+    let (settings, g) = (Arc::new(settings), Arc::new(g));
+    let lookups = rest.into_iter().filter(|m| m.data.source != "link").map(|m| {
+        let (http, settings, temp, g, nxm) = (state.http.clone(), settings.clone(), state.temp.clone(), g.clone(), state.nxm.clone());
+        async move {
+            let ctx = Ctx { http: &http, settings: &settings, temp: &temp, game: &g, nxm: &nxm };
+            (m.id, sources::stats(&ctx, &m.data).await)
+        }
+    });
+    let found: Vec<(i64, R<Stats>)> = futures_util::stream::iter(lookups).buffer_unordered(6).collect().await;
+    for (id, r) in found {
+        match r {
+            Ok(s) => {
+                out.mods.insert(id, s);
+            }
+            Err(e) => out.error = out.error.or(Some(e)),
         }
     }
     Ok(out)
@@ -1565,6 +1615,8 @@ pub fn run() {
             add_mods,
             remove_mod,
             check_updates,
+            mod_details,
+            mod_stats,
             update_mod,
             events,
             queue_sync,

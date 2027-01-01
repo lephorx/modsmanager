@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   ArrowUpCircle,
   CircleCheck,
@@ -24,13 +24,15 @@ import {
   RotateCcw,
 } from "lucide-vue-next";
 import { api, isActive, LOADER_LABEL, type Action, type Job, type ModView } from "@/lib/api";
+import { loadStats, modStats, sortMods, view, WITHIN, type Sort } from "@/lib/listView";
 import { checkUpdates, currentGame, gameJobs, hasPaths, nextFromNexus, nexusPending, refresh, runSync, stopNexus, store } from "@/lib/store";
 import { gameDialog } from "@/lib/dialogs";
-import { ago, hideImg, bytes, count, SOURCE_LABEL } from "@/lib/format";
+import { ago, agoUnix, hideImg, bytes, compact, count, SOURCE_LABEL, STATE } from "@/lib/format";
 import { errorText, toast } from "@/lib/toast";
 import { openSettings } from "@/lib/settingsDialog";
 import AddModDialog from "@/components/AddModDialog.vue";
 import AppDialog from "@/components/AppDialog.vue";
+import ModDetailsDialog from "@/components/ModDetailsDialog.vue";
 import RowMenu, { type RowMenuItem } from "@/components/RowMenu.vue";
 import UnmanagedDialog from "@/components/UnmanagedDialog.vue";
 
@@ -40,6 +42,8 @@ const adding = ref(false);
 const reviewing = ref(false);
 /** "I already have this": link files in the folders to this mod */
 const adopting = ref<ModView | null>(null);
+/** the mod whose details are open; by id, so the popup follows live changes to the list */
+const openId = ref<number | null>(null);
 const confirmRemove = ref<ModView | null>(null);
 const busy = ref<Record<number, boolean>>({});
 
@@ -51,14 +55,36 @@ const LOADER_HELP: Record<string, { text: string; url: string }> = {
   bepinex: { text: "Add BepInExPack from Thunderstore to the list (Add mod), or install it by hand.", url: "https://thunderstore.io/package/bbepis/BepInExPack/" },
 };
 const mods = computed(() => o.value?.mods ?? []);
+const opened = computed(() => mods.value.find((m) => m.id === openId.value) ?? null);
 const shown = computed(() => {
   const q = query.value.trim().toLowerCase();
-  return mods.value.filter(
-    (m) =>
-      (tab.value === "all" || m.target === tab.value) &&
-      (!q || m.name.toLowerCase().includes(q) || m.author.toLowerCase().includes(q)),
+  const since = view.within ? Date.now() / 1000 - view.within * 86400 : 0;
+  return sortMods(
+    mods.value.filter(
+      (m) =>
+        (tab.value === "all" || m.target === tab.value) &&
+        (!q || m.name.toLowerCase().includes(q) || m.author.toLowerCase().includes(q)) &&
+        (!since || (modStats(m)?.updated ?? 0) >= since),
+    ),
   );
 });
+
+const SORTS: Record<Sort, string> = {
+  name: "Name",
+  updated: "Recently updated",
+  downloads: "Most downloaded",
+  added: "Newest on the list",
+  size: "Largest",
+};
+/** downloads and update dates live at the sources; only asked for when the list needs them */
+const needsStats = computed(() => view.sort === "updated" || view.sort === "downloads" || view.within > 0);
+watch(
+  [needsStats, () => mods.value.map((m) => m.id).join()],
+  () => {
+    if (needsStats.value && game.value && mods.value.length) void loadStats(game.value.id, mods.value);
+  },
+  { immediate: true },
+);
 const counts = computed(() => ({
   all: mods.value.length,
   content: mods.value.filter((m) => m.target === "content").length,
@@ -76,13 +102,6 @@ const ACTION: Record<Action, { label: string; cls: string }> = {
   update: { label: "Update", cls: "a-update" },
   repair: { label: "Repair", cls: "a-update" },
   remove: { label: "Remove", cls: "a-remove" },
-};
-
-const STATE: Record<ModView["state"], { label: string; state: string }> = {
-  installed: { label: "Installed", state: "running" },
-  missing: { label: "Not installed", state: "idle" },
-  outdated: { label: "Other version", state: "preparing" },
-  broken: { label: "Files missing", state: "error" },
 };
 
 /** This game's jobs in the current run of the queue (from the oldest one still going). */
@@ -329,11 +348,19 @@ function added(m: ModView) {
         <button :class="{ active: tab === 'content' }" role="tab" @click="tab = 'content'"><Box /> Content <span class="tab-count">{{ counts.content }}</span></button>
         <button :class="{ active: tab === 'code' }" role="tab" @click="tab = 'code'"><Code2 /> Code <span class="tab-count">{{ counts.code }}</span></button>
       </div>
-      <span class="spacer" />
-      <label class="input-icon" style="width: 260px">
-        <Search />
-        <input v-model="query" class="input" placeholder="Search the list" aria-label="Search the list" />
-      </label>
+      <div class="list-filters">
+        <Loader2 v-if="view.loading" class="spin muted" :size="16" style="align-self: center" aria-label="Loading downloads and update dates" />
+        <select v-model.number="view.within" class="select" aria-label="Last updated" title="When the mod was last updated by its author">
+          <option v-for="w in WITHIN" :key="w.days" :value="w.days">{{ w.label }}</option>
+        </select>
+        <select v-model="view.sort" class="select" aria-label="Sort by" title="Sort by">
+          <option v-for="(label, key) in SORTS" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <label class="input-icon">
+          <Search />
+          <input v-model="query" class="input" placeholder="Search the list" aria-label="Search the list" />
+        </label>
+      </div>
     </div>
 
     <div v-if="!o && store.loading" class="card mod-list">
@@ -346,38 +373,41 @@ function added(m: ModView) {
       <button class="btn btn-primary" @click="adding = true"><Plus /> Add mod</button>
     </div>
     <div v-else-if="o && !shown.length" class="card empty">
-      <Search />
-      <h3>Nothing matches</h3>
+      <Loader2 v-if="view.loading && view.within" class="spin" /><Search v-else />
+      <h3>{{ view.loading && view.within ? "Checking when mods were updated…" : "Nothing matches" }}</h3>
     </div>
     <div v-else-if="o" class="card mod-list">
-      <div v-for="m in shown" :key="m.id" class="mod-row">
+      <div v-for="m in shown" :key="m.id" class="mod-row opens" @click="openId = m.id">
         <span class="mod-thumb">
           <Code2 v-if="m.target === 'code'" /><Box v-else />
           <img v-if="m.thumbUrl" :src="m.thumbUrl" alt="" loading="lazy" @error="hideImg" />
         </span>
         <div class="stack mod-main">
           <div class="row" style="gap: 8px; min-width: 0">
-            <span class="mod-name ellipsis" :title="m.name">{{ m.name }}</span>
+            <button class="mod-name ellipsis" :title="m.name" aria-haspopup="dialog">{{ m.name }}</button>
             <span class="chip">{{ SOURCE_LABEL[m.source] }}</span>
             <span class="chip num" :title="m.fileHash ? `Pinned file ${m.fileRef || ''} ${m.fileHash}` : undefined">{{ m.version }}</span>
             <span v-if="m.target === 'code'" class="chip"><Code2 /> Code</span>
           </div>
           <span class="hint ellipsis">
             <template v-if="m.author">by {{ m.author }} · </template>{{ added(m) }}<template v-if="m.fileSize"> · {{ bytes(m.fileSize) }}</template>
+            <template v-if="needsStats && modStats(m)?.downloads != null"> · {{ compact(modStats(m)!.downloads!) }} downloads</template>
+            <template v-if="needsStats && modStats(m)?.updated"> · Mod updated {{ agoUnix(modStats(m)!.updated!) }}</template>
           </span>
         </div>
-        <button v-if="store.updates[m.id]" class="btn btn-sm btn-tint" :disabled="busy[m.id]" :title="`Pin ${store.updates[m.id]!.version} for everyone`" @click="updateMod(m)">
+        <button v-if="store.updates[m.id]" class="btn btn-sm btn-tint" :disabled="busy[m.id]" :title="`Pin ${store.updates[m.id]!.version} for everyone`" @click.stop="updateMod(m)">
           <Loader2 v-if="busy[m.id]" class="spin" /><ArrowUpCircle v-else /> {{ store.updates[m.id]!.version }}
         </button>
         <span class="badge" :data-state="STATE[m.state].state" :title="m.state === 'outdated' ? `You have ${m.localVersion}` : undefined">
           <span class="dot" />{{ STATE[m.state].label }}
         </span>
-        <RowMenu :items="menu(m)" :label="`More for ${m.name}`" />
+        <span @click.stop><RowMenu :items="menu(m)" :label="`More for ${m.name}`" /></span>
       </div>
     </div>
 
     </template>
 
+    <ModDetailsDialog v-if="opened" :key="opened.id" :mod="opened" @close="openId = null" />
     <AddModDialog v-if="adding" @close="adding = false" />
     <UnmanagedDialog v-if="reviewing && game" :game="game.id" @close="(reviewing = false), refresh()" />
     <UnmanagedDialog v-if="adopting && game" :game="game.id" :for-mod="adopting" @close="(adopting = null), refresh()" />

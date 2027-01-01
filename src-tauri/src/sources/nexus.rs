@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{check, s, Ctx, Fetch};
+use super::{check, s, Ctx, Details, Fetch, Picture, Stats};
 use crate::db::NewMod;
 
 const API: &str = "https://api.nexusmods.com/v1";
@@ -229,6 +229,36 @@ pub async fn latest(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Option<NewMod>, Strin
     let d = domain(ctx)?;
     let (_, m) = json(get(ctx, &format!("/games/{d}/mods/{}.json", cur.source_id))?, "Nexus Mods").await?;
     Ok(Some(to_new(ctx, &m, f, &cur.source_id, &cur.target)))
+}
+
+async fn page(ctx: &Ctx<'_>, mod_id: &str) -> Result<Value, String> {
+    let d = domain(ctx)?;
+    let (status, m) = json(get(ctx, &format!("/games/{d}/mods/{mod_id}.json"))?, "Nexus Mods").await?;
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Err("Nexus Mods doesn't show this mod's page right now".into());
+    }
+    Ok(m)
+}
+
+fn stats_of(m: &Value) -> Stats {
+    Stats { downloads: m["mod_downloads"].as_i64(), updated: m["updated_timestamp"].as_i64() }
+}
+
+pub async fn stats(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Stats, String> {
+    Ok(stats_of(&page(ctx, &cur.source_id).await?))
+}
+
+pub async fn details(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Details, String> {
+    let m = page(ctx, &cur.source_id).await?;
+    let picture = s(&m["picture_url"]);
+    Ok(Details {
+        stats: stats_of(&m),
+        summary: s(&m["summary"]),
+        description: s(&m["description"]),
+        format: "bbcode",
+        pictures: if picture.is_empty() { vec![] } else { vec![Picture { thumb: picture.clone(), full: picture }] },
+        ..Default::default()
+    })
 }
 
 /// The download, if the account may download it right now: Premium always, free accounts once

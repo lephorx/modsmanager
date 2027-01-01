@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{check, s, Ctx, Fetch};
+use super::{check, s, Ctx, Details, Fetch, Stats};
 use crate::db::NewMod;
 
 const BASE: &str = "https://thunderstore.io";
@@ -95,6 +95,48 @@ pub async fn latest(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Option<NewMod>, Strin
     let pkg = package(ctx, ns, name).await?;
     let ver = &pkg["latest"];
     Ok((s(&ver["version_number"]) != cur.file_ref).then(|| to_new(ctx, &pkg, ver)))
+}
+
+/// The package endpoint hides the total downloads (-1); the metrics endpoint has them.
+async fn downloads(ctx: &Ctx<'_>, ns: &str, name: &str) -> Option<i64> {
+    let v = json(ctx, format!("{BASE}/api/v1/package-metrics/{ns}/{name}/")).await.ok()?;
+    v["downloads"].as_i64().filter(|n| *n >= 0)
+}
+
+fn updated(pkg: &Value) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(pkg["date_updated"].as_str()?).ok().map(|d| d.timestamp())
+}
+
+pub async fn stats(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Stats, String> {
+    let (ns, name) = cur.source_id.split_once('/').ok_or("Bad Thunderstore id")?;
+    let (pkg, downloads) = tokio::join!(package(ctx, ns, name), downloads(ctx, ns, name));
+    Ok(Stats { downloads, updated: updated(&pkg?) })
+}
+
+pub async fn details(ctx: &Ctx<'_>, cur: &NewMod) -> Result<Details, String> {
+    let (ns, name) = cur.source_id.split_once('/').ok_or("Bad Thunderstore id")?;
+    let (pkg, downloads, readme) = tokio::join!(
+        package(ctx, ns, name),
+        downloads(ctx, ns, name),
+        json(ctx, format!("{BASE}/api/experimental/package/{ns}/{name}/{}/readme/", cur.file_ref)),
+    );
+    let pkg = pkg?;
+    // one package can be in several games' communities, each with its own categories
+    let tags = pkg["community_listings"]
+        .as_array()
+        .and_then(|a| a.iter().find(|l| s(&l["community"]) == ctx.game.data.thunderstore))
+        .and_then(|l| l["categories"].as_array())
+        .map(|a| a.iter().map(s).collect())
+        .unwrap_or_default();
+    Ok(Details {
+        stats: Stats { downloads, updated: updated(&pkg) },
+        summary: s(&pkg["latest"]["description"]),
+        description: readme.map(|r| s(&r["markdown"])).unwrap_or_default(),
+        format: "markdown",
+        pictures: vec![],
+        tags,
+        homepage: s(&pkg["latest"]["website_url"]),
+    })
 }
 
 pub fn fetch(ctx: &Ctx<'_>, cur: &NewMod) -> Fetch {
