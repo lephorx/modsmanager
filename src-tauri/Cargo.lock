@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "mods-manager"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
